@@ -10,8 +10,10 @@ import tempfile
 import unittest
 
 
-def make_pe(path, imports=(), delayed=(), arch="x64"):
-    """Create non-executable PE import-table fixtures; the tool must never load them."""
+def make_pe(path, imports=(), delayed=(), arch="x64", exports=None):
+    """Create non-executable PE import-table fixtures; the tool must never load them.
+
+    exports: optional list of (name, forwarder-or-None); presence adds an export directory."""
     data = bytearray(0x8000)
     is64 = arch == "x64"
     optional_size = 240 if is64 else 224
@@ -52,6 +54,31 @@ def make_pe(path, imports=(), delayed=(), arch="x64"):
             else:
                 struct.pack_into("<IIIIIIII", data, descriptors + i * width,
                                  1, name_rva, 0, thunk_rva, thunk_rva, 0, 0, 0)
+    if exports is not None:
+        _, code_rva = allocate(b"\xC3" * 8)
+        count = len(exports)
+        head = 40 + 10 * count
+        base = cursor - 0x200 + 0x1000
+        strings = bytearray()
+
+        def string(text):
+            offset = head + len(strings)
+            strings.extend(text.encode("ascii") + b"\0")
+            return base + offset
+
+        dll_rva = string(path.name)
+        functions = [string(fwd) if fwd else code_rva for _, fwd in exports]
+        names = [string(name) for name, _ in exports]
+        block = bytearray(head) + strings
+        struct.pack_into("<IIHHIIIIIII", block, 0, 0, 0, 0, 0, dll_rva, 1, count, count,
+                         base + 40, base + 40 + 4 * count, base + 40 + 8 * count)
+        for i in range(count):
+            struct.pack_into("<I", block, 40 + 4 * i, functions[i])
+            struct.pack_into("<I", block, 40 + 4 * count + 4 * i, names[i])
+            struct.pack_into("<H", block, 40 + 8 * count + 2 * i, i)
+        _, rva = allocate(bytes(block))
+        assert rva == base
+        struct.pack_into("<II", data, 0x98 + directory_offset, rva, len(block))
     path.write_bytes(data)
 
 
@@ -70,15 +97,15 @@ class ClosureTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def pe(self, directory, name, imports=(), delayed=(), arch=None):
+    def pe(self, directory, name, imports=(), delayed=(), arch=None, exports=None):
         path = directory / name
-        make_pe(path, imports, delayed, arch or ARGS.arch)
+        make_pe(path, imports, delayed, arch or ARGS.arch, exports)
         return path
 
-    def run_closure(self, binary, code=0, include_delay=False):
+    def run_closure(self, binary, code=0, include_delay=False, exports=False):
         mode = "--closure-delay" if include_delay else "--closure"
-        result = subprocess.run([ARGS.exe, mode, str(binary)], cwd=self.cwd,
-                                env=self.env, text=True, capture_output=True, timeout=20)
+        result = subprocess.run([ARGS.exe, mode, *(["--exports"] if exports else []), str(binary)],
+                                cwd=self.cwd, env=self.env, text=True, capture_output=True, timeout=20)
         self.assertEqual(code, result.returncode, result.stderr)
         paths = result.stdout.splitlines()
         self.assertEqual(paths, sorted(set(paths), key=str.casefold), result.stdout)
@@ -230,10 +257,43 @@ class ClosureTests(unittest.TestCase):
         paths, _ = self.run_closure(root)
         self.assertEqual(paths, {str(real).casefold()})
 
+    def test_exports_verified_through_forwarders(self):
+        # Every fixture import is the symbol "Required".
+        root = self.pe(self.cwd, "root.exe",
+                       ["good.dll", "bad.dll", "noexports.dll", "fwd.dll", "brokenfwd.dll", "lostfwd.dll"],
+                       ["late.dll"])
+        listed = [
+            self.pe(self.first, "good.dll", exports=[("Required", None)]),
+            self.pe(self.first, "bad.dll", exports=[("required", None), ("Other", None)]),
+            self.pe(self.first, "noexports.dll"),
+            self.pe(self.first, "fwd.dll", exports=[("Required", "target.Middle")]),
+            self.pe(self.first, "brokenfwd.dll", exports=[("Required", "target.Nope")]),
+            self.pe(self.first, "lostfwd.dll", exports=[("Required", "absent.Required")]),
+        ]
+        self.pe(self.second, "target.dll", exports=[("Middle", "final.Required"), ("Required", None)])
+        self.pe(self.second, "final.dll", exports=[("Required", None)])
+        self.pe(self.first, "late.dll")
+        paths, result = self.run_closure(root)
+        self.assertEqual(paths, {str(p).casefold() for p in listed})
+        self.assertNotIn("MISSING-EXPORT", result.stderr)
+        self.assertIn("verify exports/loadability", result.stderr)
+        paths, result = self.run_closure(root, 1, exports=True)
+        self.assertEqual(paths, {str(p).casefold() for p in listed})
+        err = result.stderr
+        self.assertRegex(err, r"MISSING-EXPORT \[normal\] bad\.dll!Required <- .*root\.exe: Required not exported")
+        self.assertRegex(err, r"MISSING-EXPORT \[normal\] noexports\.dll!Required ")
+        self.assertRegex(err, r"brokenfwd\.dll!Required .*forwarded -> target\.Nope, but Nope not exported by .*target\.dll")
+        self.assertRegex(err, r"lostfwd\.dll!Required .*absent\.dll not found")
+        self.assertNotRegex(err, r"\] (good|fwd)\.dll!")
+        self.assertNotIn("late.dll!", err)
+        self.assertIn("Exports: 6 imported symbols checked, 4 missing.", err)
+        _, result = self.run_closure(root, 1, include_delay=True, exports=True)
+        self.assertIn("MISSING-EXPORT [delay] late.dll!Required", result.stderr)
+
     def test_no_arguments_and_missing_root(self):
         self.run_closure(self.root / "missing.exe", 2)
         for mode in ("--closure", "--closure-delay"):
-            for args in ([], [""], ["one.exe", "two.exe"]):
+            for args in ([], [""], ["one.exe", "two.exe"], ["--exports"], ["--exports", ""]):
                 result = subprocess.run([ARGS.exe, mode, *args], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 2)
                 self.assertFalse(result.stdout)

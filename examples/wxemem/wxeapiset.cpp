@@ -7,6 +7,7 @@
 //   wxeapiset --bin C:\path\binary.dll
 //   wxeapiset --closure C:\path\binary.exe > dependencies.txt
 //   wxeapiset --closure-delay C:\path\binary.exe > potential-dependencies.txt
+//   wxeapiset --closure --exports C:\path\binary.exe
 //   wxeapiset --self-test
 //
 // Detects v6, v7, and v7 with a v6 compatibility header at runtime.
@@ -24,7 +25,10 @@
 // Both search CWD then PATH only.
 // Stdout is a sorted list of resolved dependency paths (excluding the root).
 // Diagnostics/summary go to stderr; nonzero exit means the list is incomplete.
-// Does not model LoadLibrary, export forwarders, SxS, KnownDLLs or loader policy.
+// --exports (closure modes) also checks every imported name/ordinal against the
+// resolved DLL's export table, following export forwarders (which the loader
+// resolves at load time); forwarder targets are checked, not added to the list.
+// Does not model LoadLibrary, SxS, KnownDLLs or loader policy.
 // Exit codes: 0 = mapped/listed, 1 = absent/no host, 2 = error.
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -41,6 +45,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <memory>
 #include <set>
@@ -380,6 +385,29 @@ struct ImportModule {
     std::vector<std::wstring> symbols;
 };
 
+struct ExportTable {
+    bool present = false;
+    uint32_t base = 0;
+    // Per ordinal index: nullopt = empty slot, "" = local code/data, else "Module.Symbol" forwarder.
+    std::vector<std::optional<std::wstring>> functions;
+    std::map<std::wstring, uint32_t> names;
+
+    // Import symbol syntax matches ImportModule::symbols ("Name" or "#ordinal").
+    std::optional<std::wstring> find(const std::wstring &symbol) const {
+        size_t index = 0;
+        if (!symbol.empty() && symbol[0] == L'#') {
+            const auto ordinal = std::wcstoul(symbol.c_str() + 1, nullptr, 10);
+            if (ordinal < base || ordinal - base >= functions.size()) return std::nullopt;
+            index = ordinal - base;
+        } else {
+            const auto it = names.find(symbol);
+            if (it == names.end()) return std::nullopt;
+            index = it->second;
+        }
+        return functions[index];
+    }
+};
+
 class PeImports {
     const std::vector<uint8_t> &bytes;
     std::vector<IMAGE_SECTION_HEADER> sections;
@@ -434,14 +462,14 @@ class PeImports {
         for (size_t i = 0; i < data.size; ++i) {
             const auto ch = bytes[data.offset + i];
             if (!ch) {
-                require(!value.empty(), "Malformed PE: empty import name");
+                require(!value.empty(), "Malformed PE: empty import/export name");
                 return value;
             }
-            require(ch >= 32 && ch < 127, "Malformed PE: non-printable import name");
+            require(ch >= 32 && ch < 127, "Malformed PE: non-printable import/export name");
             value.push_back(ch);
-            require(value.size() <= 32766, "Malformed PE: import name too long");
+            require(value.size() <= 32766, "Malformed PE: import/export name too long");
         }
-        throw std::runtime_error("Malformed PE: unterminated import name");
+        throw std::runtime_error("Malformed PE: unterminated import/export name");
     }
 
     uint64_t addressToRva(uint64_t address, bool isRva) const {
@@ -506,11 +534,50 @@ class PeImports {
         throw std::runtime_error("Malformed PE: unterminated import descriptor table");
     }
 
+    size_t exportArray(uint32_t rva, uint32_t count, size_t width) const {
+        if (!count) return 0;
+        require(rva != 0, "Malformed PE: missing export array");
+        const auto data = span(rva);
+        require(count <= data.size / width, "Malformed PE: truncated export array");
+        return data.offset;
+    }
+
+    void exportDirectory(IMAGE_DATA_DIRECTORY dir) {
+        if (!dir.VirtualAddress && !dir.Size) return;
+        require(dir.VirtualAddress && dir.Size >= sizeof(IMAGE_EXPORT_DIRECTORY),
+                "Malformed PE: short export directory");
+        const auto d = fromRva<IMAGE_EXPORT_DIRECTORY>(dir.VirtualAddress);
+        require(d.NumberOfFunctions <= 0x10000 && d.NumberOfNames <= 0x10000,
+                "Malformed PE: export table too large");
+        exports.present = true;
+        exports.base = d.Base;
+        const auto functions = exportArray(d.AddressOfFunctions, d.NumberOfFunctions, sizeof(uint32_t));
+        const auto names = exportArray(d.AddressOfNames, d.NumberOfNames, sizeof(uint32_t));
+        const auto ordinals = exportArray(d.AddressOfNameOrdinals, d.NumberOfNames, sizeof(uint16_t));
+        for (uint32_t i = 0; i < d.NumberOfFunctions; ++i) {
+            const auto rva = at<uint32_t>(functions + i * sizeof(uint32_t));
+            if (!rva) {
+                exports.functions.emplace_back(std::nullopt);
+            } else if (rva >= dir.VirtualAddress && rva - dir.VirtualAddress < dir.Size) {
+                exports.functions.emplace_back(stringAt(rva));
+            } else {
+                exports.functions.emplace_back(std::wstring{});
+            }
+        }
+        for (uint32_t i = 0; i < d.NumberOfNames; ++i) {
+            const auto index = at<uint16_t>(ordinals + i * sizeof(uint16_t));
+            require(index < d.NumberOfFunctions, "Malformed PE: export name ordinal out of range");
+            exports.names.emplace(stringAt(at<uint32_t>(names + i * sizeof(uint32_t))), index);
+        }
+    }
+
 public:
     uint16_t machine = 0;
     std::vector<ImportModule> modules;
+    ExportTable exports;
 
-    explicit PeImports(const std::vector<uint8_t> &input, bool includeDelay = true) : bytes(input) {
+    explicit PeImports(const std::vector<uint8_t> &input, bool includeDelay = true, bool includeExports = false)
+        : bytes(input) {
         const auto dos = at<IMAGE_DOS_HEADER>(0);
         require(dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew >= 0, "Not a DOS/PE binary");
         const auto nt = static_cast<size_t>(dos.e_lfanew);
@@ -546,6 +613,10 @@ public:
                 directory(at<IMAGE_DATA_DIRECTORY>(optional + directoriesOffset +
                           index * sizeof(IMAGE_DATA_DIRECTORY)), index == IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT);
             }
+        }
+        if (includeExports && IMAGE_DIRECTORY_ENTRY_EXPORT < count) {
+            exportDirectory(at<IMAGE_DATA_DIRECTORY>(optional + directoriesOffset +
+                            IMAGE_DIRECTORY_ENTRY_EXPORT * sizeof(IMAGE_DATA_DIRECTORY)));
         }
     }
 };
@@ -744,6 +815,7 @@ public:
 class ClosureResolver {
     const SchemaInfo schema;
     std::vector<Contract> contracts;
+    std::vector<Contract> compat;
     ResolveHost nativeResolve = nullptr;
     QuerySchema nativeQuery = nullptr;
 public:
@@ -755,7 +827,24 @@ public:
             require(module != nullptr, "Cannot find the already loaded ntdll.dll");
             nativeResolve = nativeExport<ResolveHost>(module, "ApiSetGetImplementationHost");
             nativeQuery = nativeExport<QuerySchema>(module, "ApiSetQuerySchema");
+            if (schema.hybrid) compat = parse(snapshotV6(map));
         }
+    }
+
+    // V7's native query has no importer, so a contract whose default host is the
+    // forwarding DLL itself (kernel32 -> api-ms-win-core-* -> kernel32) needs the
+    // importer exception the loader applies. Only the hybrid v6 header exposes it.
+    std::optional<std::wstring> importerException(const std::wstring &contract,
+                                                  const std::wstring &importer) const {
+        const auto source = schema.major == 6 ? &contracts : &compat;
+        const auto found = lookup(*source, normalize(contract));
+        if (!found) return std::nullopt;
+        for (const auto &mapping : found->mappings) {
+            if (!mapping.importer.empty() && lower(mapping.importer) == importer && !mapping.host.empty()) {
+                return mapping.host;
+            }
+        }
+        return std::nullopt;
     }
 
     NativeResult resolve(const std::wstring &input, const std::wstring &importer) const {
@@ -784,7 +873,8 @@ public:
     }
 };
 
-int printClosure(const wchar_t *path, uintptr_t map, const SchemaInfo &schema, bool includeDelay) {
+int printClosure(const wchar_t *path, uintptr_t map, const SchemaInfo &schema, bool includeDelay,
+                 bool verifyExports) {
     const DependencySearch search;
     const std::wstring input = path;
     const auto root = input.find_first_of(L"\\/:") == std::wstring::npos ?
@@ -795,13 +885,26 @@ int printClosure(const wchar_t *path, uintptr_t map, const SchemaInfo &schema, b
     std::vector<std::wstring> pending{*root};
     size_t missing = 0, errors = 0, unavailable = 0;
     uint16_t machine = 0;
+    struct Edge {
+        std::wstring importer, module, target;
+        bool delayed;
+        std::vector<std::wstring> symbols;
+    };
+    std::vector<Edge> edges;
+    std::map<std::wstring, ExportTable, PathLess> exportTables;
     std::fwprintf(stderr, L"wxeapiset: closure using %ls process PEB, schema %u.%u%ls; CWD then PATH.\n"
-                  L"%ls Excludes dynamic loads/export forwarders;\n"
-                  L"does not reproduce KnownDLLs/SxS/Windows loader policy or verify exports/loadability.\n",
+                  L"%ls Excludes dynamic loads%ls;\n"
+                  L"does not reproduce KnownDLLs/SxS/Windows loader policy or verify %ls.\n",
                   sizeof(void *) == 8 ? L"x64" : L"x86", schema.major, schema.minor,
                   schema.hybrid ? L" (v6 compatibility header)" : L"",
                   includeDelay ? L"Includes normal and potential delay dependencies." :
-                                 L"Normal imports only; excludes delay dependencies.");
+                                 L"Normal imports only; excludes delay dependencies.",
+                  verifyExports ? L"" : L"/export forwarders",
+                  verifyExports ? L"loadability" : L"exports/loadability");
+    if (verifyExports) {
+        std::fwprintf(stderr, L"Verifying imported names/ordinals against exports, following forwarders "
+                      L"(forwarder targets are checked, not listed).\n");
+    }
     if (schema.major == 7) {
         std::fwprintf(stderr, L"V7 default hosts only; importer-specific overrides are not evaluated.\n");
     }
@@ -809,7 +912,7 @@ int printClosure(const wchar_t *path, uintptr_t map, const SchemaInfo &schema, b
         const auto current = pending[index];
         try {
             const auto bytes = readBinary(current.c_str());
-            const PeImports pe(bytes, includeDelay);
+            const PeImports pe(bytes, includeDelay, verifyExports);
             if (index == 0) {
                 machine = pe.machine;
                 if ((machine == IMAGE_FILE_MACHINE_AMD64) != (sizeof(void *) == 8)) {
@@ -823,6 +926,7 @@ int printClosure(const wchar_t *path, uintptr_t map, const SchemaInfo &schema, b
                     (pe.machine == IMAGE_FILE_MACHINE_AMD64 ? "x64" : "x86") +
                     ", root binary requires " + (machine == IMAGE_FILE_MACHINE_AMD64 ? "x64" : "x86"));
             }
+            if (verifyExports) exportTables.emplace(current, pe.exports);
             const auto importer = lower(current.substr(current.find_last_of(L'\\') + 1));
             for (const auto &module : pe.modules) {
                 try {
@@ -848,6 +952,9 @@ int printClosure(const wchar_t *path, uintptr_t map, const SchemaInfo &schema, b
                                       module.name.c_str(), displayPath(current).c_str());
                         continue;
                     }
+                    if (verifyExports) {
+                        edges.push_back({current, module.name, *found, module.delayed, module.symbols});
+                    }
                     if (visited.insert(*found).second) {
                         require(visited.size() <= 10000, "Dependency traversal limit exceeded (10000 files)");
                         dependencies.insert(*found);
@@ -865,8 +972,88 @@ int printClosure(const wchar_t *path, uintptr_t map, const SchemaInfo &schema, b
             if (index == 0) break;
         }
     }
+    size_t missingExports = 0, checkedSymbols = 0, unverifiable = 0;
+    if (verifyExports) {
+        struct Unverifiable {};
+        const auto tableFor = [&](const std::wstring &file) -> const ExportTable & {
+            auto it = exportTables.find(file);
+            if (it == exportTables.end()) {
+                const auto bytes = readBinary(file.c_str());
+                it = exportTables.emplace(file, PeImports(bytes, false, true).exports).first;
+            }
+            return it->second;
+        };
+        // Empty result = resolved to code/data, else why the loader would fail to bind it.
+        const auto check = [&](std::wstring file, std::wstring symbol) -> std::wstring {
+            std::wstring chain;
+            for (int hop = 0; hop <= 32; ++hop) {
+                const auto found = tableFor(file).find(symbol);
+                if (!found) {
+                    return (chain.empty() ? L"" : L"forwarded" + chain + L", but ") + symbol +
+                           L" not exported by " + displayPath(file);
+                }
+                if (found->empty()) return {};
+                chain += L" -> " + *found;
+                const auto dot = found->find_last_of(L'.');
+                if (dot == std::wstring::npos || dot == 0 || dot + 1 == found->size()) {
+                    return L"malformed forwarder" + chain;
+                }
+                auto target = found->substr(0, dot);
+                symbol = found->substr(dot + 1);
+                if (target.find(L'.') == std::wstring::npos) target += L".dll";  // as the loader does
+                const auto forwarder = lower(file.substr(file.find_last_of(L'\\') + 1));
+                const auto resolved = resolver.resolve(target, forwarder);
+                if (!resolved.resolved || resolved.host.empty()) {
+                    return L"forwarded" + chain + L", but " + target + L" is an unresolved contract";
+                }
+                const auto next = search.find(resolved.host);
+                if (!next) return L"forwarded" + chain + L", but " + resolved.host + L" not found";
+                const auto same = [](const std::wstring &a, const std::wstring &b) {
+                    return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+                };
+                if (same(*next, file)) {
+                    const auto host = resolver.importerException(target, forwarder);
+                    const auto alternate = host ? search.find(*host) : std::nullopt;
+                    if (!alternate || same(*alternate, file)) throw Unverifiable{};
+                    file = *alternate;
+                    continue;
+                }
+                file = *next;
+            }
+            return L"forwarder chain too long" + chain;
+        };
+        for (const auto &edge : edges) {
+            // A target that could not be read was already reported as an ERROR.
+            if (!exportTables.count(edge.target)) continue;
+            for (const auto &symbol : edge.symbols) {
+                ++checkedSymbols;
+                try {
+                    const auto reason = check(edge.target, symbol);
+                    if (reason.empty()) continue;
+                    ++missingExports;
+                    std::fwprintf(stderr, L"MISSING-EXPORT [%ls] %ls!%ls <- %ls: %ls\n",
+                                  edge.delayed ? L"delay" : L"normal", edge.module.c_str(), symbol.c_str(),
+                                  displayPath(edge.importer).c_str(), reason.c_str());
+                } catch (const Unverifiable &) {
+                    ++unverifiable;
+                } catch (const std::exception &error) {
+                    ++errors;
+                    std::fwprintf(stderr, L"ERROR verifying %ls!%ls <- %ls: %hs\n", edge.module.c_str(),
+                                  symbol.c_str(), displayPath(edge.importer).c_str(), error.what());
+                }
+            }
+        }
+    }
     for (const auto &dependency : dependencies) std::wprintf(L"%ls\n", displayPath(dependency).c_str());
-    const int result = errors ? 2 : (missing || unavailable) ? 1 : 0;
+    const int result = errors ? 2 : (missing || unavailable || missingExports) ? 1 : 0;
+    if (verifyExports) {
+        std::fwprintf(stderr, L"Exports: %zu imported symbols checked, %zu missing", checkedSymbols, missingExports);
+        if (unverifiable) {
+            std::fwprintf(stderr, L", %zu unverifiable (API-set forwarder back to its own DLL; "
+                          L"the importer exception is not exposed by this schema)", unverifiable);
+        }
+        std::fwprintf(stderr, L".\n");
+    }
     std::fwprintf(stderr, L"Closure %ls: %zu dependency files (root excluded), %zu missing/unresolved edges, "
                   L"%zu unavailable contracts, %zu errors.\n",
                   result ? L"INCOMPLETE" : L"complete for the stated import/search model",
@@ -879,8 +1066,8 @@ void usage() {
         L"Usage: wxeapiset <api-/ext- contract[.dll]> [--importer module.dll]\n"
         L"       wxeapiset --list [--importer module.dll]\n"
         L"       wxeapiset --bin <EXE/DLL path>\n"
-        L"       wxeapiset --closure <EXE/DLL path>\n"
-        L"       wxeapiset --closure-delay <EXE/DLL path>\n"
+        L"       wxeapiset --closure [--exports] <EXE/DLL path>\n"
+        L"       wxeapiset --closure-delay [--exports] <EXE/DLL path>\n"
         L"       wxeapiset --self-test\n"
         L"Auto-detects active API-set v6/v7 (including v7 with a v6 header).\n"
         L"V6: parsed lookup/list/importer mappings. V7: native default-host query.\n"
@@ -891,11 +1078,14 @@ void usage() {
         L"--closure recursively walks normal imports only (no delay-load imports).\n"
         L"--closure-delay recursively walks both normal and potential delay-load imports.\n"
         L"Both closure modes search CWD, then PATH only.\n"
+        L"--exports also checks each imported name/ordinal against the resolved DLL's exports,\n"
+        L"following export forwarders (a missing one fails the load with 0xC0000139).\n"
         L"PATH entries allow surrounding whitespace/quotes; blank entries are ignored.\n"
         L"Stdout: unique sorted dependency paths, root excluded. Diagnostics: stderr.\n"
         L"Closure allows cross-architecture input with a warning; dependencies must match the root.\n"
         L"Closure does not model dynamic loads,\n"
-        L"export forwarders, KnownDLLs, SxS, or actual Windows loader search policy.\n"
+        L"KnownDLLs, SxS, or actual Windows loader search policy; without --exports,\n"
+        L"it does not check exports or forwarders either.\n"
         L"Uses the tool's PEB, not an offline schema; prefer matching x86/x64 architecture.\n"
         L"Normal WOW64 filesystem redirection applies: x86 System32 paths access SysWOW64;\n"
         L"use Sysnative from an x86 process when inspecting native System32 binaries.\n"
@@ -999,6 +1189,48 @@ void peSelfTest() {
         else put(0x380, uint32_t{0x10001140});
         require(PeImports(bytes).modules[1].symbols == std::vector<std::wstring>{L"ExampleFunction"},
                 "PE legacy VA delay import test failed");
+        {
+            // Export directory at RVA 0x1200 (file 0x400), size 0x100: ordinals 5..7 =
+            // local "Alpha", empty slot, forwarder "Fwd" -> "Other.Beta".
+            const size_t directories = 0x98 + (pe64 ? offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory) :
+                                                      offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory));
+            auto exported = bytes;
+            auto place = [&](size_t offset, const auto &value) {
+                std::memcpy(exported.data() + offset, &value, sizeof(value));
+            };
+            place(directories + IMAGE_DIRECTORY_ENTRY_EXPORT * sizeof(IMAGE_DATA_DIRECTORY),
+                  IMAGE_DATA_DIRECTORY{0x1200, 0x100});
+            IMAGE_EXPORT_DIRECTORY dir{};
+            dir.Base = 5;
+            dir.NumberOfFunctions = 3;
+            dir.NumberOfNames = 2;
+            dir.AddressOfFunctions = 0x1240;
+            dir.AddressOfNames = 0x1250;
+            dir.AddressOfNameOrdinals = 0x1258;
+            place(0x400, dir);
+            const uint32_t functions[] = {0x1100, 0, 0x1280};
+            const uint32_t names[] = {0x1260, 0x1270};
+            const uint16_t ordinals[] = {0, 2};
+            place(0x440, functions);
+            place(0x450, names);
+            place(0x458, ordinals);
+            std::memcpy(exported.data() + 0x460, "Alpha", 6);
+            std::memcpy(exported.data() + 0x470, "Fwd", 4);
+            std::memcpy(exported.data() + 0x480, "Other.Beta", 11);
+            require(!PeImports(exported).exports.present, "PE exports parsed without request");
+            const auto table = PeImports(exported, false, true).exports;
+            require(table.present && table.find(L"Alpha") == std::wstring{} && table.find(L"#5") == std::wstring{} &&
+                    table.find(L"Fwd") == std::wstring{L"Other.Beta"} &&
+                    table.find(L"#7") == std::wstring{L"Other.Beta"} &&
+                    !table.find(L"#6") && !table.find(L"#4") && !table.find(L"#8") &&
+                    !table.find(L"Missing") && !table.find(L"alpha"), "PE export fixture failed");
+            const uint16_t badOrdinal = 3;
+            place(0x458, badOrdinal);
+            bool rejected = false;
+            try { (void)PeImports(exported, false, true); }
+            catch (const std::runtime_error &) { rejected = true; }
+            require(rejected, "Malformed PE export ordinal accepted");
+        }
         for (int test = 0; test < 6; ++test) {
             auto broken = bytes;
             if (test == 0) broken.resize(30);
@@ -1119,7 +1351,7 @@ void selfTest() {
     try { (void)identify(v7Bytes); }
     catch (const std::runtime_error &) { rejected = true; }
     require(rejected, "Unknown schema version accepted");
-    std::wprintf(L"Self-test passed: PE32/PE32+ imports/bounds, v6/v7/hybrid detection, native queries/errors, v6 resolution.\n");
+    std::wprintf(L"Self-test passed: PE32/PE32+ imports/exports/bounds, v6/v7/hybrid detection, native queries/errors, v6 resolution.\n");
 }
 
 } // namespace
@@ -1130,12 +1362,13 @@ int wmain(int argc, wchar_t **argv) {
         if (argc == 2 && std::wstring(argv[1]) == L"--self-test") { selfTest(); return 0; }
         const bool closureDelay = argc >= 2 && std::wstring(argv[1]) == L"--closure-delay";
         if (argc >= 2 && (std::wstring(argv[1]) == L"--closure" || closureDelay)) {
-            if (argc != 3 || !*argv[2]) {
-                std::fwprintf(stderr, L"Usage: wxeapiset %ls <EXE/DLL path>\n", argv[1]);
+            const bool exports = argc >= 3 && std::wstring(argv[2]) == L"--exports";
+            if (argc != (exports ? 4 : 3) || !*argv[argc - 1]) {
+                std::fwprintf(stderr, L"Usage: wxeapiset %ls [--exports] <EXE/DLL path>\n", argv[1]);
                 return 2;
             }
             const auto map = activeMap();
-            return printClosure(argv[2], map, identifyLive(map), closureDelay);
+            return printClosure(argv[argc - 1], map, identifyLive(map), closureDelay, exports);
         }
         const bool binary = argc >= 2 && std::wstring(argv[1]) == L"--bin";
         if (binary) {

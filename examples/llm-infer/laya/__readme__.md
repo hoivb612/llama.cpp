@@ -1550,3 +1550,31 @@ ENSEMBLE (code + guard override)   32/36  (88.9%)   a=10/10 b=3/3 c=12/12 d=1/1 
 guard false positives : 0
 
 One incidental robustness signal: the new run's raw output was 11,855 bytes vs the original 12,825 — the model phrased things differently, but every extracted field and therefore every classification was identical. The schema is pinning the parts that matter.
+
+==================
+
+> Your model is two pieces glued end to end. The file makes it literal:
+
+weights.bin  =  90,269,204 bytes total
+├── encoder   offsets 0 … 90,261,503   (90.26 MB,  99.991%)   6 transformer layers
+└── head      offsets 90,261,504 … end (7,700 bytes, 0.009%)  head.weight[384x5] + head.bias[5]
+
+The encoder turns a sentence into 384 numbers. That's its whole job. "No strong opinion on that" goes in, a 384-dimensional vector comes out that encodes what the sentence means. This part knows English. It knows nothing about your game, your options, or Mara. It's the 90 MB.
+
+The head is one matrix multiply:  384 → 5 . It takes those 384 meaning-numbers and produces one score per option. That's 384 × 5 = 1,920 weights plus 5 biases = 7,700 bytes. It's the last 0.009% of the file.
+
+The  5  in  [384x5]  is your option count. The head is the only part of the model that knows this particular dialogue node has five choices, or what those choices are about. Everything upstream is generic language understanding.
+
+So when I said "per-node head":
+
+Ship one 90 MB encoder. For each dialogue node in the game, train and ship a separate ~8 KB head.
+
+Node D1 (examples\llm-infer\prompts\reasoning\D1.txt) has 5 options → a  [384x5]  head. Node D7 has 7 (a–f plus  z ) → a  [384x7]  head, ~10.7 KB. A thousand dialogue nodes would be 90 MB + ~10 MB of heads, and inference is: run the encoder once (5 ms), then multiply by whichever node's head you're currently at (microseconds — it's 1,920 multiply-adds).
+
+The analogy that fits: the encoder understands what the player said; the head decides which of this node's buttons that meaning maps to. Understanding is expensive and reusable. Button-mapping is nearly free and node-specific.
+
+This also explains the version-locking point I raised. If a writer reorders options in node D1's script, the encoder is fine — but D1's 7,700-byte head is now mapping meanings to the wrong button indices, silently and confidently. The head and the dialogue script are one artifact.
+
+And it reframes the labelling bottleneck usefully: you are not training a language model per node. You're fitting 1,920 numbers. That needs far less data than it sounds — which is exactly why 62 examples got you to 95.2%.
+
+The cross-encoder alternative I mentioned replaces the fixed  [384xK]  head with a single  [384x1]  scorer that you run once per option, feeding it the option's text alongside the utterance. One head for the whole game, no version-locking, no per-node training — at the cost of K forward passes instead of 1.
