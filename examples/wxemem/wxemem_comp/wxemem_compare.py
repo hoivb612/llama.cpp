@@ -18,6 +18,8 @@ from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
 MIB = 2**20
+# 1.2.0 keeps the 1.1.0 physical/kernel/memory_list fields used below; formula unchanged.
+SUPPORTED_VERSIONS = ("1.1.0", "1.2.0")
 CATEGORIES = (
     ("Kernel pool", "Paged + nonpaged", "4263EB"),
     ("Kernel + driver code", "Resident", "12A594"),
@@ -78,8 +80,9 @@ def load_report(path, label=None):
     data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object)
     if not isinstance(data, dict):
         raise ValueError("Report must be a JSON object")
-    if data.get("wxemem_version") != "1.1.0":
-        raise ValueError("Unsupported wxemem_version; expected 1.1.0. Review its formula before enabling another version.")
+    if data.get("wxemem_version") not in SUPPORTED_VERSIONS:
+        raise ValueError(f"Unsupported wxemem_version; expected one of {', '.join(SUPPORTED_VERSIONS)}. "
+                         "Review its formula before enabling another version.")
     total = byte_value(data, "physical", "total_bytes")
     available = byte_value(data, "physical", "available_bytes")
     used = byte_value(data, "physical", "used_bytes")
@@ -192,7 +195,7 @@ def make_deck(a, b, title):
         "Generated locally: " + datetime.now(timezone.utc).isoformat(),
         f"A: {a.path}\nSHA-256: {a.digest}\nTotal physical bytes: {a.total}",
         f"B: {b.path}\nSHA-256: {b.digest}\nTotal physical bytes: {b.total}",
-        "Accounting: wxemem 1.1.0 Memory Breakdown (Approximate).",
+        f"Accounting: wxemem {'/'.join(SUPPORTED_VERSIONS)} Memory Breakdown (Approximate) (same formula).",
         "Used = Total - Available; pool = paged + nonpaged; code = driver + system code.",
         "Residual = Used - pool - code - resident cache - modified list.",
         "Paged pool is total paged pool, NOT resident paged pool. The stack reconciles by construction, not by disjoint page measurement.",
