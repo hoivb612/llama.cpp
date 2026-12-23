@@ -1,0 +1,2 @@
+admin@spark-f8ce:~/b612/llama.cpp/llama.cpp/docs$ bin/llama-server --host 127.0.0.1 --port 8081 -ngl 999 -c 131072 --jinja --parallel 1 --flash-attn on --no-webui -m ~/b612/models/Qwen3/Qwen3.8-27B/Qwen3.8-27B-UD-Q4_K_M.gguf
+
