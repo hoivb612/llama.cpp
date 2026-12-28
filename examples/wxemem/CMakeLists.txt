@@ -51,7 +51,7 @@ if (WIN32)
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
 
-    add_executable(topo topo.c)
+    add_executable(topo cpu_info/topo.c)
     install(TARGETS topo RUNTIME)
     target_compile_definitions(topo PRIVATE
         _WIN32_WINNT=0x0601
@@ -60,7 +60,7 @@ if (WIN32)
         NOMINMAX
     )
 
-    add_executable(bwtest bwtest.c)
+    add_executable(bwtest cpu_info/bwtest.c)
     install(TARGETS bwtest RUNTIME)
     target_compile_definitions(bwtest PRIVATE
         _WIN32_WINNT=0x0601
@@ -69,7 +69,7 @@ if (WIN32)
         NOMINMAX
     )
 
-    add_executable(ccxrun ccxrun.c)
+    add_executable(ccxrun cpu_info/ccxrun.c)
     install(TARGETS ccxrun RUNTIME)
     target_compile_definitions(ccxrun PRIVATE
         _WIN32_WINNT=0x0601
@@ -78,9 +78,9 @@ if (WIN32)
         NOMINMAX
     )
 
-    add_executable(membw membw.cpp)
+    add_executable(membw cpu_info/membw.cpp)
     install(TARGETS membw RUNTIME)
-    target_compile_definitions(ccxrun PRIVATE
+    target_compile_definitions(membw PRIVATE
         _WIN32_WINNT=0x0601
         _CRT_SECURE_NO_WARNINGS
         WIN32_LEAN_AND_MEAN
@@ -96,7 +96,7 @@ if (WIN32)
     #   usampler_c - the pure-C89 port     (usampler.c) for older toolchains
     # dbghelp: symbolization; winmm: 1 ms timer resolution.
     # -----------------------------------------------------------------------
-    add_executable(usampler usampler.cpp)
+    add_executable(usampler cpu_info/usampler.cpp)
     install(TARGETS usampler RUNTIME)
     target_compile_features(usampler PRIVATE cxx_std_17)
     target_compile_definitions(usampler PRIVATE
@@ -107,7 +107,7 @@ if (WIN32)
     )
     target_link_libraries(usampler PRIVATE dbghelp winmm)
 
-   add_executable(usampler_c usampler.c)
+    add_executable(usampler_c cpu_info/usampler.c)
     install(TARGETS usampler_c RUNTIME)
     target_compile_definitions(usampler_c PRIVATE
         _WIN32_WINNT=0x0601
@@ -117,7 +117,7 @@ if (WIN32)
     )
     target_link_libraries(usampler_c PRIVATE dbghelp winmm)
 
-    add_executable(usampler_so usampler_so2001.c)
+    add_executable(usampler_so cpu_info/usampler_so2001.c)
     install(TARGETS usampler_so RUNTIME)
     target_compile_features(usampler_so PRIVATE cxx_std_17)
     target_compile_definitions(usampler_so PRIVATE
@@ -132,7 +132,7 @@ if (WIN32)
     # cpuid_diag - AVX-512 / AVX512-FP16 CPUID diagnostic. Self-contained C,
     # no extra libraries (uses <intrin.h> __cpuid/__cpuidex/_xgetbv).
     # -----------------------------------------------------------------------
-    add_executable(cpuid_diag cpuid_diag.c)
+    add_executable(cpuid_diag cpu_info/cpuid_diag.c)
     install(TARGETS cpuid_diag RUNTIME)
     target_compile_definitions(cpuid_diag PRIVATE
         _WIN32_WINNT=0x0601
